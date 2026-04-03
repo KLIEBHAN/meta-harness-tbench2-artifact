@@ -145,27 +145,69 @@ def _model_name_uses_anthropic_transport(model_name: str) -> bool:
     return "claude" in lowered or "anthropic" in lowered
 
 
-async def _close_temporary_litellm_session(session: Any) -> None:
-    """Best-effort close for temporary LiteLLM sessions created during overrides."""
-    if session is None:
+async def _close_litellm_closeable(value: Any, debug_label: str) -> None:
+    """Best-effort close for LiteLLM-related clients, sessions, and transports."""
+    if value is None:
         return
 
-    try:
-        aclose = getattr(session, "aclose", None)
-        if callable(aclose):
-            await aclose()
-            return
+    seen_ids: set[int] = set()
+    pending: list[Any] = [value]
 
-        close = getattr(session, "close", None)
-        if callable(close):
-            result = close()
-            if inspect.isawaitable(result):
-                await result
-    except Exception:
-        _LOGGER.debug(
-            "Failed to close temporary LiteLLM session",
-            exc_info=True,
+    while pending:
+        candidate = pending.pop()
+        candidate_id = id(candidate)
+        if candidate_id in seen_ids:
+            continue
+        seen_ids.add(candidate_id)
+
+        try:
+            aclose = getattr(candidate, "aclose", None)
+            if callable(aclose):
+                result = aclose()
+                if inspect.isawaitable(result):
+                    await result
+                continue
+
+            close = getattr(candidate, "close", None)
+            if callable(close):
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+                continue
+        except Exception:
+            _LOGGER.debug(
+                "Failed to close %s",
+                debug_label,
+                exc_info=True,
+            )
+            continue
+
+        for attr_name in ("_client", "client", "_transport", "transport", "session"):
+            nested = getattr(candidate, attr_name, None)
+            if nested is not None:
+                pending.append(nested)
+
+
+async def _close_temporary_litellm_session(session: Any) -> None:
+    """Best-effort close for temporary LiteLLM sessions created during overrides."""
+    await _close_litellm_closeable(session, "temporary LiteLLM session")
+
+
+async def _close_cached_litellm_async_clients() -> None:
+    """Best-effort close for cached LiteLLM async HTTP clients."""
+    cache = getattr(litellm, "in_memory_llm_clients_cache", None)
+    cache_dict = getattr(cache, "cache_dict", {})
+    for cached_client in list(cache_dict.values()):
+        await _close_litellm_closeable(
+            cached_client,
+            "cached LiteLLM async client",
         )
+
+    base_handler = getattr(litellm, "base_llm_aiohttp_handler", None)
+    await _close_litellm_closeable(
+        base_handler,
+        "global LiteLLM aiohttp handler",
+    )
 
 
 # Tool description strings
@@ -541,6 +583,7 @@ class AgentHarness(Terminus2):
             client_cache = getattr(litellm, "in_memory_llm_clients_cache", None)
 
             try:
+                await _close_cached_litellm_async_clients()
                 litellm.ssl_verify = ssl_verify
                 litellm.client_session = None
                 litellm.aclient_session = None
@@ -565,6 +608,7 @@ class AgentHarness(Terminus2):
                         continue
                     temporary_sessions.append(session)
 
+                await _close_cached_litellm_async_clients()
                 litellm.ssl_verify = previous_ssl_verify
                 litellm.client_session = previous_client_session
                 litellm.aclient_session = previous_aclient_session
