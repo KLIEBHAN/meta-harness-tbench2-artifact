@@ -9,6 +9,7 @@ and injects it into the initial prompt.
 import asyncio
 import inspect
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -61,6 +62,7 @@ BLOCK_TIMEOUT_SEC = 600  # 10 minutes
 _MARKER_PREFIX = "__CMDEND__"  # Marker prefix for command completion detection
 _CODEX_DUMMY_API_KEY = "x"
 _LITELLM_SSL_OVERRIDE_LOCK = asyncio.Lock()
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -160,7 +162,10 @@ async def _close_temporary_litellm_session(session: Any) -> None:
             if inspect.isawaitable(result):
                 await result
     except Exception:
-        pass
+        _LOGGER.debug(
+            "Failed to close temporary LiteLLM session",
+            exc_info=True,
+        )
 
 
 # Tool description strings
