@@ -7,6 +7,7 @@ and injects it into the initial prompt.
 """
 
 import asyncio
+import inspect
 import json
 import os
 import time
@@ -59,6 +60,7 @@ class BlockError(Exception):
 BLOCK_TIMEOUT_SEC = 600  # 10 minutes
 _MARKER_PREFIX = "__CMDEND__"  # Marker prefix for command completion detection
 _CODEX_DUMMY_API_KEY = "x"
+_LITELLM_SSL_OVERRIDE_LOCK = asyncio.Lock()
 
 
 @dataclass
@@ -129,6 +131,36 @@ def _resolve_codex_ssl_verify() -> bool | str | None:
     if lowered in {"0", "false", "no", "off"}:
         return False
     return ssl_verify
+
+
+def _model_name_uses_anthropic_transport(model_name: str) -> bool:
+    """Infer whether the resolved model name should use Anthropic transport."""
+    lowered = model_name.strip().lower()
+    if lowered.startswith("anthropic/"):
+        return True
+    if "/" in lowered:
+        return False
+    return "claude" in lowered or "anthropic" in lowered
+
+
+async def _close_temporary_litellm_session(session: Any) -> None:
+    """Best-effort close for temporary LiteLLM sessions created during overrides."""
+    if session is None:
+        return
+
+    try:
+        aclose = getattr(session, "aclose", None)
+        if callable(aclose):
+            await aclose()
+            return
+
+        close = getattr(session, "close", None)
+        if callable(close):
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+    except Exception:
+        pass
 
 
 # Tool description strings
@@ -429,8 +461,10 @@ class AgentHarness(Terminus2):
             pass
         return None
 
-    def _get_model_request_overrides(self, model_name: str) -> tuple[str, dict[str, Any]]:
-        """Resolve lightweight CODEX routing onto LiteLLM's OpenAI-compatible path.
+    def _get_model_request_overrides(
+        self, model_name: str
+    ) -> tuple[str, dict[str, Any], bool]:
+        """Resolve CODEX routing and whether the final request still uses Anthropic.
 
         Supported entrypoints:
         - `-m codex/<model>` with optional `CODEX_API_BASE` / `CODEX_API_KEY`
@@ -439,7 +473,7 @@ class AgentHarness(Terminus2):
         """
         normalized_model = model_name.strip()
         if not normalized_model:
-            return model_name, {}
+            return model_name, {}, False
 
         explicit_api_base = getattr(self._llm, "_api_base", None)
         env_codex_api_base = _first_non_empty_env("CODEX_API_BASE")
@@ -448,12 +482,15 @@ class AgentHarness(Terminus2):
 
         use_codex_endpoint = False
         lowered = normalized_model.lower()
+        # `codex/<model>` is always treated as an OpenAI-compatible alias.
         if lowered.startswith("codex/"):
             normalized_model = normalized_model.split("/", 1)[1].strip()
             normalized_model = f"openai/{normalized_model}"
             use_codex_endpoint = True
+        # An explicitly configured CODEX endpoint should also handle normal OpenAI names.
         elif (env_codex_api_base or (explicit_api_base and has_codex_credentials)) and lowered.startswith("openai/"):
             use_codex_endpoint = True
+        # Bare model names are promoted onto the OpenAI path only when CODEX is configured.
         elif (env_codex_api_base or (explicit_api_base and has_codex_credentials)) and "/" not in normalized_model:
             normalized_model = f"openai/{normalized_model}"
             use_codex_endpoint = True
@@ -472,7 +509,11 @@ class AgentHarness(Terminus2):
             if ssl_verify is not None:
                 overrides["ssl_verify"] = ssl_verify
 
-        return normalized_model, overrides
+        uses_anthropic_transport = (
+            not use_codex_endpoint
+            and _model_name_uses_anthropic_transport(normalized_model)
+        )
+        return normalized_model, overrides, uses_anthropic_transport
 
     async def _call_litellm_acompletion(self, **completion_kwargs):
         """Call LiteLLM, applying CODEX-specific SSL overrides when requested.
@@ -482,37 +523,55 @@ class AgentHarness(Terminus2):
         For CODEX endpoints we temporarily set the global LiteLLM SSL config,
         flush the client cache, execute the request, and then restore state.
         """
-        ssl_verify = completion_kwargs.get("ssl_verify")
+        completion_kwargs = dict(completion_kwargs)
+        ssl_verify = completion_kwargs.pop("ssl_verify", None)
         if ssl_verify is None:
             return await litellm.acompletion(**completion_kwargs)
 
-        previous_ssl_verify = getattr(litellm, "ssl_verify", True)
-        previous_env_ssl_verify = os.environ.get("SSL_VERIFY")
-        previous_client_session = getattr(litellm, "client_session", None)
-        previous_aclient_session = getattr(litellm, "aclient_session", None)
-        client_cache = getattr(litellm, "in_memory_llm_clients_cache", None)
+        async with _LITELLM_SSL_OVERRIDE_LOCK:
+            previous_ssl_verify = getattr(litellm, "ssl_verify", True)
+            previous_env_ssl_verify = os.environ.get("SSL_VERIFY")
+            previous_client_session = getattr(litellm, "client_session", None)
+            previous_aclient_session = getattr(litellm, "aclient_session", None)
+            client_cache = getattr(litellm, "in_memory_llm_clients_cache", None)
 
-        try:
-            litellm.ssl_verify = ssl_verify
-            litellm.client_session = None
-            litellm.aclient_session = None
-            if isinstance(ssl_verify, bool):
-                os.environ["SSL_VERIFY"] = "true" if ssl_verify else "false"
-            else:
-                os.environ["SSL_VERIFY"] = str(ssl_verify)
-            if client_cache is not None and hasattr(client_cache, "flush_cache"):
-                client_cache.flush_cache()
-            return await litellm.acompletion(**completion_kwargs)
-        finally:
-            litellm.ssl_verify = previous_ssl_verify
-            litellm.client_session = previous_client_session
-            litellm.aclient_session = previous_aclient_session
-            if previous_env_ssl_verify is None:
-                os.environ.pop("SSL_VERIFY", None)
-            else:
-                os.environ["SSL_VERIFY"] = previous_env_ssl_verify
-            if client_cache is not None and hasattr(client_cache, "flush_cache"):
-                client_cache.flush_cache()
+            try:
+                litellm.ssl_verify = ssl_verify
+                litellm.client_session = None
+                litellm.aclient_session = None
+                if isinstance(ssl_verify, bool):
+                    os.environ["SSL_VERIFY"] = "true" if ssl_verify else "false"
+                else:
+                    os.environ["SSL_VERIFY"] = str(ssl_verify)
+                if client_cache is not None and hasattr(client_cache, "flush_cache"):
+                    client_cache.flush_cache()
+                return await litellm.acompletion(**completion_kwargs)
+            finally:
+                temporary_sessions = []
+                for session in (
+                    getattr(litellm, "client_session", None),
+                    getattr(litellm, "aclient_session", None),
+                ):
+                    if session is None:
+                        continue
+                    if session is previous_client_session or session is previous_aclient_session:
+                        continue
+                    if any(session is existing for existing in temporary_sessions):
+                        continue
+                    temporary_sessions.append(session)
+
+                litellm.ssl_verify = previous_ssl_verify
+                litellm.client_session = previous_client_session
+                litellm.aclient_session = previous_aclient_session
+                if previous_env_ssl_verify is None:
+                    os.environ.pop("SSL_VERIFY", None)
+                else:
+                    os.environ["SSL_VERIFY"] = previous_env_ssl_verify
+                if client_cache is not None and hasattr(client_cache, "flush_cache"):
+                    client_cache.flush_cache()
+
+                for session in temporary_sessions:
+                    await _close_temporary_litellm_session(session)
 
     def _parse_tool_calls(
         self, tool_calls: list[dict[str, Any]]
@@ -626,7 +685,13 @@ class AgentHarness(Terminus2):
         Retries on rate limit, network, and server errors.
         Does NOT retry on BadRequestError (e.g. image too large).
         """
-        resolved_model, request_overrides = self._get_model_request_overrides(model)
+        (
+            resolved_model,
+            request_overrides,
+            uses_anthropic_transport,
+        ) = self._get_model_request_overrides(model)
+        if uses_anthropic_transport:
+            messages = add_anthropic_caching(messages, resolved_model)
         kwargs = {
             "model": resolved_model,
             "messages": messages,
@@ -697,12 +762,10 @@ class AgentHarness(Terminus2):
             },
         ]
 
-        messages = add_anthropic_caching(multimodal_messages, self._model_name)
-
         # Call LLM with retry logic
         try:
             response = await self._call_llm_for_image(
-                messages=messages,
+                messages=multimodal_messages,
                 model=self._model_name,
                 temperature=self._temperature,
                 max_tokens=self._llm.get_model_output_limit(),
@@ -750,11 +813,13 @@ class AgentHarness(Terminus2):
 
         This bypasses harbor's Chat class to get access to tool_calls.
         """
-        # Apply Anthropic caching
-        messages = add_anthropic_caching(messages, self._model_name)
-        resolved_model, request_overrides = self._get_model_request_overrides(
-            self._model_name
-        )
+        (
+            resolved_model,
+            request_overrides,
+            uses_anthropic_transport,
+        ) = self._get_model_request_overrides(self._model_name)
+        if uses_anthropic_transport:
+            messages = add_anthropic_caching(messages, resolved_model)
 
         # Build completion kwargs
         completion_kwargs = {

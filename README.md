@@ -55,7 +55,14 @@ OpenAI-style chat completions with tool calling, and `image_read` works only if 
 endpoint also accepts OpenAI-style multimodal `image_url` inputs. A `codex/<model>`
 alias is still supported, but `openai/<model>` avoids LiteLLM model-info warnings.
 
-If your wrapper uses a self-signed or locally issued certificate, set:
+If your wrapper uses a self-signed or locally issued certificate, prefer pointing
+the harness at the issuing CA bundle:
+
+```bash
+export CODEX_SSL_VERIFY=/path/to/ca-bundle.pem
+```
+
+For local-only testing, you can also disable verification entirely:
 
 ```bash
 export CODEX_SKIP_SSL_VERIFY=true
