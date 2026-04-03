@@ -29,16 +29,28 @@ harbor run \
   --n-attempts 5
 ```
 
-### CODEX / OpenAI-compatible endpoint
+### OpenAI-Compatible Wrappers
 
-If you want to run against a CODEX-style OpenAI-compatible wrapper instead of Anthropic,
-set a custom base URL and keep the model name on the normal OpenAI path:
+The harness can also run against OpenAI-compatible wrapper endpoints instead of
+Anthropic directly. Preferred env vars:
+
+- `OPENAI_COMPAT_API_BASE`
+- `OPENAI_COMPAT_API_KEY`
+- `OPENAI_COMPAT_SSL_VERIFY`
+- `OPENAI_COMPAT_SKIP_SSL_VERIFY`
+
+Backward-compatible aliases are also supported for existing setups:
+
+- `CODEX_*`
+- `CLAUDE_CODE_WRAPPER_*`
+
+#### CODEX wrapper
 
 ```bash
 pip install harbor
 
-export CODEX_API_BASE=https://codex-openai-wrapper/v1
-export CODEX_API_KEY=${CODEX_API_KEY:-x}
+export OPENAI_COMPAT_API_BASE=https://codex-openai-wrapper/v1
+export OPENAI_COMPAT_API_KEY=${OPENAI_COMPAT_API_KEY:-x}
 
 harbor run \
   --agent-import-path agent:AgentHarness \
@@ -49,38 +61,68 @@ harbor run \
   --n-attempts 5
 ```
 
-`CODEX_API_BASE` may point either to the API base (for example `/v1`) or directly to
-`/chat/completions`; the harness normalizes both forms. The endpoint must support
-OpenAI-style chat completions with tool calling, and `image_read` works only if the
-endpoint also accepts OpenAI-style multimodal `image_url` inputs. A `codex/<model>`
-alias is still supported, but `openai/<model>` avoids LiteLLM model-info warnings.
+#### Claude Code OpenAI Wrapper
+
+This wrapper already exposes `/v1/chat/completions` and OpenAI-style tool calling.
+The harness supports a local `claude-code/<model>` alias for convenience:
+
+```bash
+pip install harbor
+
+export OPENAI_COMPAT_API_BASE=http://localhost:8000/v1
+export OPENAI_COMPAT_API_KEY=${OPENAI_COMPAT_API_KEY:-x}
+
+harbor run \
+  --agent-import-path agent:AgentHarness \
+  -d terminal-bench@2.0 \
+  -m claude-code/claude-sonnet-4-5-20250929 \
+  -n 8 \
+  --n-attempts 1
+```
+
+If you use the Claude Code wrapper, make sure the wrapper itself is configured for
+tool passthrough. The wrapper's README notes that OpenAI `tools` requests require
+`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` on the wrapper side.
+
+`OPENAI_COMPAT_API_BASE` may point either to the API base (for example `/v1`) or
+directly to `/chat/completions`; the harness normalizes both forms. The endpoint must
+support OpenAI-style chat completions with tool calling, and `image_read` works only
+if the endpoint also accepts OpenAI-style multimodal `image_url` inputs. Both
+`codex/<model>` and `claude-code/<model>` aliases resolve onto the OpenAI transport
+path internally.
 
 If your wrapper uses a self-signed or locally issued certificate, prefer pointing
 the harness at the issuing CA bundle:
 
 ```bash
-export CODEX_SSL_VERIFY=/path/to/ca-bundle.pem
+export OPENAI_COMPAT_SSL_VERIFY=/path/to/ca-bundle.pem
 ```
 
 For local-only testing, you can also disable verification entirely:
 
 ```bash
-export CODEX_SKIP_SSL_VERIFY=true
+export OPENAI_COMPAT_SKIP_SSL_VERIFY=true
 ```
 
-For repeated local runs, the repo also includes a small wrapper script plus env template:
+For repeated local runs, the repo also includes small wrapper scripts plus env templates:
 
 ```bash
 cp .env.codex.example .env.codex
 ./scripts/run-codex.sh
 ```
 
-The script auto-loads `.env.codex` if present and otherwise falls back to sane defaults.
-By default it runs the dataset-level `hello-world@1.0` smoke test without forcing a task.
-You can override the task ad hoc:
+```bash
+cp .env.claude-code-wrapper.example .env.claude-code-wrapper
+./scripts/run-claude-code-wrapper.sh
+```
+
+Both scripts auto-load their matching env file if present and otherwise fall back to
+sane defaults. By default they run the dataset-level `hello-world@1.0` smoke test
+without forcing a task. You can override the task ad hoc:
 
 ```bash
 ./scripts/run-codex.sh -d terminal-bench@2.0 -t <task-name> -n 1
+./scripts/run-claude-code-wrapper.sh -d terminal-bench@2.0 -t <task-name> -n 1
 ```
 
 ## Method

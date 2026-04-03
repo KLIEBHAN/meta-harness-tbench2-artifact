@@ -60,7 +60,7 @@ class BlockError(Exception):
 
 BLOCK_TIMEOUT_SEC = 600  # 10 minutes
 _MARKER_PREFIX = "__CMDEND__"  # Marker prefix for command completion detection
-_CODEX_DUMMY_API_KEY = "x"
+_OPENAI_WRAPPER_DUMMY_API_KEY = "x"
 _LITELLM_SSL_OVERRIDE_LOCK = asyncio.Lock()
 _LOGGER = logging.getLogger(__name__)
 
@@ -111,19 +111,31 @@ def _normalize_openai_compatible_api_base(raw_value: str | None) -> str | None:
     return normalized
 
 
-def _resolve_codex_ssl_verify() -> bool | str | None:
-    """Resolve CODEX-specific TLS verification overrides for LiteLLM.
+def _resolve_openai_wrapper_ssl_verify() -> bool | str | None:
+    """Resolve OpenAI-compatible wrapper TLS verification overrides for LiteLLM.
 
     Supported forms:
-    - `CODEX_SKIP_SSL_VERIFY=true` to disable verification
-    - `CODEX_SSL_VERIFY=false` to disable verification
-    - `CODEX_SSL_VERIFY=/path/to/ca-bundle.pem` to use a custom CA bundle
+    - `OPENAI_COMPAT_SKIP_SSL_VERIFY=true` to disable verification
+    - `OPENAI_COMPAT_SSL_VERIFY=false` to disable verification
+    - `OPENAI_COMPAT_SSL_VERIFY=/path/to/ca-bundle.pem` to use a custom CA bundle
+
+    Backward-compatible aliases:
+    - `CLAUDE_CODE_WRAPPER_*`
+    - `CODEX_*`
     """
-    skip_ssl = _first_non_empty_env("CODEX_SKIP_SSL_VERIFY")
+    skip_ssl = _first_non_empty_env(
+        "OPENAI_COMPAT_SKIP_SSL_VERIFY",
+        "CLAUDE_CODE_WRAPPER_SKIP_SSL_VERIFY",
+        "CODEX_SKIP_SSL_VERIFY",
+    )
     if isinstance(skip_ssl, str) and skip_ssl.lower() in {"1", "true", "yes", "on"}:
         return False
 
-    ssl_verify = _first_non_empty_env("CODEX_SSL_VERIFY")
+    ssl_verify = _first_non_empty_env(
+        "OPENAI_COMPAT_SSL_VERIFY",
+        "CLAUDE_CODE_WRAPPER_SSL_VERIFY",
+        "CODEX_SSL_VERIFY",
+    )
     if ssl_verify is None:
         return None
 
@@ -511,63 +523,79 @@ class AgentHarness(Terminus2):
     def _get_model_request_overrides(
         self, model_name: str
     ) -> tuple[str, dict[str, Any], bool]:
-        """Resolve CODEX routing and whether the final request still uses Anthropic.
+        """Resolve OpenAI-compatible wrapper routing and Anthropic transport usage.
 
         Supported entrypoints:
-        - `-m codex/<model>` with optional `CODEX_API_BASE` / `CODEX_API_KEY`
-        - `-m openai/<model>` plus `CODEX_API_BASE`
-        - `-m <model>` plus `CODEX_API_BASE`
+        - `-m codex/<model>` or `-m claude-code/<model>`
+        - `-m openai/<model>` plus wrapper env config
+        - `-m <model>` plus wrapper env config
         """
         normalized_model = model_name.strip()
         if not normalized_model:
             return model_name, {}, False
 
         explicit_api_base = getattr(self._llm, "_api_base", None)
-        env_codex_api_base = _first_non_empty_env("CODEX_API_BASE")
-        has_codex_credentials = _first_non_empty_env("CODEX_API_KEY") is not None
-        codex_api_base = explicit_api_base or env_codex_api_base
+        env_wrapper_api_base = _first_non_empty_env(
+            "OPENAI_COMPAT_API_BASE",
+            "CLAUDE_CODE_WRAPPER_API_BASE",
+            "CODEX_API_BASE",
+        )
+        has_wrapper_credentials = (
+            _first_non_empty_env(
+                "OPENAI_COMPAT_API_KEY",
+                "CLAUDE_CODE_WRAPPER_API_KEY",
+                "CODEX_API_KEY",
+            )
+            is not None
+        )
+        wrapper_api_base = explicit_api_base or env_wrapper_api_base
 
-        use_codex_endpoint = False
+        use_openai_wrapper = False
         lowered = normalized_model.lower()
-        # `codex/<model>` is always treated as an OpenAI-compatible alias.
-        if lowered.startswith("codex/"):
+        # Provider-local aliases still resolve onto the OpenAI transport path.
+        if lowered.startswith("codex/") or lowered.startswith("claude-code/"):
             normalized_model = normalized_model.split("/", 1)[1].strip()
             normalized_model = f"openai/{normalized_model}"
-            use_codex_endpoint = True
-        # An explicitly configured CODEX endpoint should also handle normal OpenAI names.
-        elif (env_codex_api_base or (explicit_api_base and has_codex_credentials)) and lowered.startswith("openai/"):
-            use_codex_endpoint = True
-        # Bare model names are promoted onto the OpenAI path only when CODEX is configured.
-        elif (env_codex_api_base or (explicit_api_base and has_codex_credentials)) and "/" not in normalized_model:
+            use_openai_wrapper = True
+        # An explicitly configured wrapper endpoint should also handle normal OpenAI names.
+        elif (env_wrapper_api_base or (explicit_api_base and has_wrapper_credentials)) and lowered.startswith("openai/"):
+            use_openai_wrapper = True
+        # Bare model names are promoted onto the OpenAI path only when a wrapper is configured.
+        elif (env_wrapper_api_base or (explicit_api_base and has_wrapper_credentials)) and "/" not in normalized_model:
             normalized_model = f"openai/{normalized_model}"
-            use_codex_endpoint = True
+            use_openai_wrapper = True
 
         overrides: dict[str, Any] = {}
-        api_base = _normalize_openai_compatible_api_base(codex_api_base)
-        if api_base and (use_codex_endpoint or explicit_api_base):
+        api_base = _normalize_openai_compatible_api_base(wrapper_api_base)
+        if api_base and (use_openai_wrapper or explicit_api_base):
             overrides["api_base"] = api_base
 
-        if use_codex_endpoint:
+        if use_openai_wrapper:
             overrides["api_key"] = (
-                _first_non_empty_env("CODEX_API_KEY", "OPENAI_API_KEY")
-                or _CODEX_DUMMY_API_KEY
+                _first_non_empty_env(
+                    "OPENAI_COMPAT_API_KEY",
+                    "CLAUDE_CODE_WRAPPER_API_KEY",
+                    "CODEX_API_KEY",
+                    "OPENAI_API_KEY",
+                )
+                or _OPENAI_WRAPPER_DUMMY_API_KEY
             )
-            ssl_verify = _resolve_codex_ssl_verify()
+            ssl_verify = _resolve_openai_wrapper_ssl_verify()
             if ssl_verify is not None:
                 overrides["ssl_verify"] = ssl_verify
 
         uses_anthropic_transport = (
-            not use_codex_endpoint
+            not use_openai_wrapper
             and _model_name_uses_anthropic_transport(normalized_model)
         )
         return normalized_model, overrides, uses_anthropic_transport
 
     async def _call_litellm_acompletion(self, **completion_kwargs):
-        """Call LiteLLM, applying CODEX-specific SSL overrides when requested.
+        """Call LiteLLM, applying wrapper-specific SSL overrides when requested.
 
         LiteLLM's OpenAI-compatible path currently initializes shared clients from
         global SSL settings, so a per-request `ssl_verify` kwarg is not sufficient.
-        For CODEX endpoints we temporarily set the global LiteLLM SSL config,
+        For OpenAI-compatible wrapper endpoints we temporarily set the global LiteLLM SSL config,
         flush the client cache, execute the request, and then restore state.
         """
         completion_kwargs = dict(completion_kwargs)

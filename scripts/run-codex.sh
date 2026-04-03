@@ -12,12 +12,16 @@ if [[ -f "${ENV_FILE}" ]]; then
   set +a
 fi
 
-: "${CODEX_API_BASE:=https://codex-openai-wrapper/v1}"
-: "${CODEX_API_KEY:=x}"
+: "${OPENAI_COMPAT_API_BASE:=${CODEX_API_BASE:-https://codex-openai-wrapper/v1}}"
+: "${OPENAI_COMPAT_API_KEY:=${CODEX_API_KEY:-x}}"
+: "${CODEX_API_BASE:=${OPENAI_COMPAT_API_BASE}}"
+: "${CODEX_API_KEY:=${OPENAI_COMPAT_API_KEY}}"
 : "${HARBOR_MODEL:=openai/gpt-5.4}"
 : "${HARBOR_DATASET:=hello-world@1.0}"
 : "${HARBOR_TASK:=}"
 
+export OPENAI_COMPAT_API_BASE
+export OPENAI_COMPAT_API_KEY
 export CODEX_API_BASE
 export CODEX_API_KEY
 
